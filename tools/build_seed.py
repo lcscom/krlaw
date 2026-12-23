@@ -95,9 +95,13 @@ def main() -> int:
         json.dump(seed, fp, ensure_ascii=False, indent=1)
 
     py_path = os.path.join(ROOT, "seed_data.py")
+    seed_json = json.dumps(seed, ensure_ascii=False)
+    if "'''" in seed_json:
+        raise SystemExit("seed_data.py 는 ''' 를 포함할 수 없습니다. 빌더를 수정하세요.")
     with open(py_path, "w", encoding="utf-8") as fp:
         fp.write('"""자동 생성 파일 — tools/build_seed.py 가 법제처 OPEN LAW MCP 실측값으로 만든다."""\n')
-        fp.write("SEED = " + json.dumps(seed, ensure_ascii=False) + "\n")
+        fp.write("import json\n\n")
+        fp.write("SEED = json.loads(r'''" + seed_json + "''')\n")
 
     print(f"[seed] wrote {json_path} ({os.path.getsize(json_path):,} bytes)")
     print(f"[seed] wrote {py_path} ({os.path.getsize(py_path):,} bytes)")
