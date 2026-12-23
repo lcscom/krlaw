@@ -145,9 +145,14 @@ python3 tools/build_seed.py --situation "가게에서 개인정보 유출됐어�
 - **요청 처리**: `GET /`(또는 `/index.html`)은 번들에 들어 있는 페이지를 그대로 내려주고, 페이지는 `fetch("api/load")`로 초기 시드를 받습니다.
   `/api/*` 경로·응답 모양은 Flask 버전과 1:1입니다(`/api/health`, `/api/load`, `/api/presets`, `/api/search`, `/api/situation`, `/api/diagram`, `/api/article`, `/api/articles`, `/api/precedent`, `/api/verify`).
 - **무료 한도 대응**: CPU 10ms/요청 — 무거운 루프 없이 점수 계산만 하고 I/O는 대기로 처리합니다.
-  동시 아웃바운드 `fetch`는 6개로 제한(`MAX_PARALLEL_FETCH`), `AbortSignal.timeout()`으로 요청 예산 `TOTAL_BUDGET = 8.6초` 안에서만 기다립니다.
+  Cloudflare Workers 의 CPU 제한은 **네트워크 I/O 대기 시간을 포함하지 않으므로**, 동시 아웃바운드 `fetch`는 6개로 제한(`MAX_PARALLEL_FETCH`)하되 타임아웃은 넉넉히 둡니다.
+  - 1회 타임아웃 `DEFAULT_TIMEOUT = 12초`, 요청 예산 `TOTAL_BUDGET = 22초` (`AbortSignal.timeout()`).
+  - `mcpPost`/`mcp`는 타임아웃·네트워크 오류·5xx(429/408 포함) 시 **300ms 백오프 후 1회 자동 재시도**(`MAX_RETRIES = 1`). `search_situation`은 뒤 병렬 조회용 6초를 남겨 두고 재시도합니다.
+  - `law.go.kr`은 간헐적으로 5~6초 이상 지연되므로, 예전 5.5~6초 예산에서는 재시도 없이 빈 화면이 나왔습니다(2026-12-24 수정).
 - **캐시**: SQLite 대신 Cloudflare Cache API(`caches.default`)에 같은 키·TTL(상황 6시간 · 법령 12시간 · 조문/검색/판례 24시간 · 도구 응답 12시간)로 저장합니다.
   Cache API는 커스텀 도메인(`krlaw.withpic.app`)에서만 동작하므로 `workers.dev` 주소는 캐시 없이 동작합니다.
+- **예시 상황 비상 폴백**: 실시간 조회가 재시도까지 실패하면, `seed_data.json` 의 `situation_fallbacks`(예시 칩 4개: 회사가 갑자기 그만두래요 / 전세 보증금 안 돌려줘요 / 가게에서 개인정보 유출됐어요 / 음식점 원산지 표시 안 하면 과태료 얼마예요?)에 미리 저장해 둔 결과를 보여 줍니다. 라이브 응답이 항상 우선이고, 폴백은 `fetched_date`(실제 조회일)를 그대로 두고 `fallback: true` 와 안내 문구를 붙이며, 화면에는 `최신 결과 다시 조회` 버튼이 나옵니다. 폴백 시드는 `python3 tools/build_seed.py` 로 다시 생성합니다.
+- **오류 표시**: 타임아웃·지연으로 조문이 비면 화면에 `다시 시도` 버튼이 나옵니다.
 - **정적 자산**: 외부 CDN·바인딩·KV·D1 없음(무료 범위 밖 과금 요소 없음).
 
 ```bash

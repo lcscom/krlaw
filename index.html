@@ -750,7 +750,7 @@ button{font-family:inherit}
     meta.appendChild(stats);
     meta.appendChild(h('div', {
       class: 'meta-note',
-      text: (s.fetched_date ? s.fetched_date + ' 기준 · ' : '') + '법제처 OPEN LAW MCP 실시간 조회 · 법적 효력 없는 참고자료'
+      text: (s.fetched_date ? s.fetched_date + ' 기준 · ' : '') + (s.fallback ? '법제처 OPEN LAW MCP 조회 저장분' : '법제처 OPEN LAW MCP 실시간 조회') + ' · 법적 효력 없는 참고자료'
     }));
     root.appendChild(meta);
 
@@ -772,10 +772,21 @@ button{font-family:inherit}
       s.warnings.forEach(function (w) { warn.appendChild(h('div', { text: '· ' + w })); });
       root.appendChild(warn);
     }
+    if (s.fallback) {
+      root.appendChild(h('div', { style: 'margin-top:10px' },
+        h('button', { type: 'button', class: 'ghost-btn accent', text: '최신 결과 다시 조회', onclick: function () { runSituation(s.query); } })));
+    }
 
     if (!(s.articles || []).length) {
+      var delayed = (s.warnings || []).length > 0 || !!s.partial;
       root.appendChild(h('div', { class: 'notice', style: 'margin-top:12px' },
-        '관련 조문을 찾지 못했어요. 상황을 조금 더 구체적으로 적거나 예시 칩을 눌러 보세요.'));
+        delayed
+          ? '조회가 잠시 지연되어 결과를 가져오지 못했어요. 아래 버튼을 눌러 다시 시도해 주세요.'
+          : '관련 조문을 찾지 못했어요. 상황을 조금 더 구체적으로 적거나 예시 칩을 눌러 보세요.'));
+      if (delayed) {
+        root.appendChild(h('div', { style: 'margin-top:10px' },
+          h('button', { type: 'button', class: 'ghost-btn accent', text: '다시 시도', onclick: function () { runSituation(s.query); } })));
+      }
       return;
     }
 

@@ -16,7 +16,15 @@ const MCP_HEADERS = {
   "Content-Type": "application/json",
   "Accept": "application/json, text/event-stream",
 };
-const DEFAULT_TIMEOUT = 6.0;
+// 법제처 MCP 호출 1회 타임아웃(초). law.go.kr 이 간헐적으로 5~6초 넘게 걸린다.
+// Cloudflare Workers 무료 플랜의 CPU 10ms 제한은 네트워크 I/O 대기 시간을 포함하지 않으므로
+// 이 대기 시간을 넉넉히 주어도 CPU 사용에는 영향이 없다.
+const DEFAULT_TIMEOUT = 12.0;
+
+// 일시적 지연(타임아웃·네트워크 오류·5xx) 시 300ms 쉬고 1회 자동 재시도
+const MAX_RETRIES = 1;
+const RETRY_BACKOFF_MS = 300;
+const MIN_RETRY_BUDGET = 1.5; // 재시도에 남아 있어야 할 최소 시간(초)
 
 // ── 캐시 TTL(초) ────────────────────────────────────────────────────────────
 const TTL_SITUATION = 6 * 3600;
@@ -26,8 +34,9 @@ const TTL_SEARCH = 24 * 3600;
 const TTL_PRECEDENT = 24 * 3600;
 const TTL_MCP = 12 * 3600;
 
-// 백엔드 요청 예산(초) — app.py 의 TOTAL_BUDGET 과 같다.
-const TOTAL_BUDGET = 8.6;
+// 백엔드 요청 예산(초). Workers 는 I/O 대기 시간이 CPU 10ms 제한에 포함되지 않으므로
+// 상황 검색(1회 12초 × 최대 2회 시도) + 병렬 조회까지 끝낼 수 있게 여유 있게 둔다.
+const TOTAL_BUDGET = 22.0;
 
 // 동시 아웃바운드 fetch 상한 (Workers 무료 플랜 동시 연결 6개 제한에 맞춤)
 const MAX_PARALLEL_FETCH = 6;
@@ -111,7 +120,13 @@ function nowSec() {
 }
 
 // ── MCP 클라이언트 (lawmcp.py) ──────────────────────────────────────────────
-class MCPError extends Error {}
+class MCPError extends Error {
+  constructor(message, retryable) {
+    super(message);
+    this.name = "MCPError";
+    this.retryable = !!retryable;
+  }
+}
 
 function parseBody(raw) {
   const text = (raw || "").trim();
@@ -149,42 +164,89 @@ function createLimiter(max) {
 }
 const limitedFetch = createLimiter(MAX_PARALLEL_FETCH);
 
-async function mcpPost(payload, timeout) {
-  const ms = Math.max(200, Math.round((timeout || DEFAULT_TIMEOUT) * 1000));
-  let resp;
-  try {
-    resp = await limitedFetch(function () {
-      return fetch(MCP_URL, {
-        method: "POST",
-        headers: MCP_HEADERS,
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(ms),
-      });
-    });
-  } catch (e) {
-    throw new MCPError("요청 실패: " + (e && e.message ? e.message : String(e)));
-  }
-  let raw = "";
-  try {
-    raw = await resp.text();
-  } catch (e) {
-    throw new MCPError("요청 실패: " + (e && e.message ? e.message : String(e)));
-  }
-  if (!resp.ok) throw new MCPError("요청 실패: HTTP " + resp.status);
-  try {
-    return parseBody(raw);
-  } catch (e) {
-    throw new MCPError("응답 파싱 실패: " + (e && e.message ? e.message : String(e)));
-  }
+function sleepMs(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
 }
 
-async function callTool(name, args, timeout) {
+/** 재시도 전 300ms 대기. opts.deadline(절대 초)이 있으면 남은 예산을 확인한다. */
+async function waitBeforeRetry(deadline, reserve) {
+  if (deadline !== null) {
+    const remain = deadline - nowSec() - reserve;
+    if (remain < MIN_RETRY_BUDGET) return false;
+  }
+  await sleepMs(RETRY_BACKOFF_MS);
+  if (deadline !== null && (deadline - nowSec() - reserve) < 0.4) return false;
+  return true;
+}
+
+/**
+ * MCP JSON-RPC POST.
+ * 타임아웃·네트워크 오류·5xx(429/408 포함)면 300ms 쉬고 MAX_RETRIES(1)회 재시도한다.
+ * opts.deadline(절대 초)이 있으면 시도 시간을 그 마감 안으로 제한하고,
+ * opts.reserve(초)는 뒤 단계(병렬 조회)를 위해 남겨 둘 시간이다.
+ */
+async function mcpPost(payload, timeout, opts) {
+  opts = opts || {};
+  const deadline = (typeof opts.deadline === "number") ? opts.deadline : null;
+  const reserve = (typeof opts.reserve === "number") ? opts.reserve : 0;
+  const baseTimeout = timeout || DEFAULT_TIMEOUT;
+  const maxAttempts = 1 + MAX_RETRIES;
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let allow = baseTimeout;
+    if (deadline !== null) {
+      // 1회차는 reserve 의 절반만 감안하고, 재시도는 reserve 를 온전히 남긴 만큼만 쓴다.
+      const guard = attempt > 1 ? reserve : reserve * 0.5;
+      allow = Math.min(allow, deadline - nowSec() - guard);
+    }
+    const ms = Math.max(200, Math.round(allow * 1000));
+    let resp;
+    try {
+      resp = await limitedFetch(function () {
+        return fetch(MCP_URL, {
+          method: "POST",
+          headers: MCP_HEADERS,
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(ms),
+        });
+      });
+    } catch (e) {
+      lastError = new MCPError("요청 실패: " + (e && e.message ? e.message : String(e)), true);
+      if (attempt < maxAttempts && await waitBeforeRetry(deadline, reserve)) continue;
+      throw lastError;
+    }
+    let raw = "";
+    try {
+      raw = await resp.text();
+    } catch (e) {
+      lastError = new MCPError("요청 실패: " + (e && e.message ? e.message : String(e)), true);
+      if (attempt < maxAttempts && await waitBeforeRetry(deadline, reserve)) continue;
+      throw lastError;
+    }
+    if (!resp.ok) {
+      const status = resp.status;
+      const retryable = status >= 500 || status === 429 || status === 408;
+      lastError = new MCPError("요청 실패: HTTP " + status, retryable);
+      if (retryable && attempt < maxAttempts && await waitBeforeRetry(deadline, reserve)) continue;
+      throw lastError;
+    }
+    try {
+      return parseBody(raw);
+    } catch (e) {
+      throw new MCPError("응답 파싱 실패: " + (e && e.message ? e.message : String(e)), false);
+    }
+  }
+  throw lastError || new MCPError("요청 실패", false);
+}
+
+async function callTool(name, args, timeout, opts) {
   const data = await mcpPost({
     jsonrpc: "2.0",
     id: 3,
     method: "tools/call",
     params: { name: name, arguments: args || {} },
-  }, timeout);
+  }, timeout, opts);
   if (data.error) {
     const err = data.error || {};
     throw new MCPError(name + ": " + (err.message || JSON.stringify(err)));
@@ -206,14 +268,14 @@ async function callTool(name, args, timeout) {
   return { _value: parsed };
 }
 
-/** MCP 도구 호출 + 도구 단위 캐시. */
-async function mcp(tool, args, timeout, ttl) {
-  const to = timeout === undefined || timeout === null ? 5.5 : timeout;
+/** MCP 도구 호출 + 도구 단위 캐시. opts 는 mcpPost 로 그대로 전달(deadline·reserve). */
+async function mcp(tool, args, timeout, ttl, opts) {
+  const to = timeout === undefined || timeout === null ? DEFAULT_TIMEOUT : timeout;
   const life = ttl === undefined || ttl === null ? TTL_MCP : ttl;
   const key = "m:" + keyHash(tool + ":" + stableArgs(args));
   const hit = await cacheGet(key, life);
   if (hit !== null) return hit;
-  const value = await callTool(tool, args, to);
+  const value = await callTool(tool, args, to, opts);
   if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length) {
     await cacheSet(key, value);
   }
@@ -432,9 +494,9 @@ function articleParagraphs(art) {
   return paras;
 }
 
-async function fetchArticle(lawName, no, branch, mst, efYd, timeout) {
+async function fetchArticle(lawName, no, branch, mst, efYd, timeout, opts) {
   branch = branch || "";
-  timeout = timeout === undefined || timeout === null ? 5.0 : timeout;
+  timeout = timeout === undefined || timeout === null ? DEFAULT_TIMEOUT : timeout;
   if (no === null || no === undefined || no === "") return null;
   const noStr = String(no).trim();
   if (!/^-?\d+$/.test(noStr)) return null;
@@ -452,7 +514,7 @@ async function fetchArticle(lawName, no, branch, mst, efYd, timeout) {
   const cacheKey = "art:" + keyHash(stableArgs(args));
   const hit = await cacheGet(cacheKey, TTL_ARTICLE);
   if (hit !== null) return hit;
-  const art = await mcp("get_article", args, timeout, TTL_ARTICLE);
+  const art = await mcp("get_article", args, timeout, TTL_ARTICLE, opts);
   if (art && typeof art === "object" && Object.keys(art).length) await cacheSet(cacheKey, art);
   return art;
 }
@@ -589,6 +651,31 @@ function todayKst() {
   return kst.toISOString().slice(0, 10);
 }
 
+// ── 예시 상황 비상 폴백 ────────────────────────────────────────────────────
+// 실시간 조회가 재시도까지 실패했을 때만 쓰는 시드 저장분(seed_data.json 의 situation_fallbacks).
+// 라이브 응답이 항상 우선이고, 폴백은 실제 조회일(fetched_date)을 그대로 유지한다.
+function normQuery(s) {
+  return String(s || "").trim().split(/\s+/).join(" ");
+}
+
+function fallbackSituation(q, warnings) {
+  const data = seed() || {};
+  const key = normQuery(q);
+  const table = data.situation_fallbacks && typeof data.situation_fallbacks === "object" ? data.situation_fallbacks : {};
+  let hit = null;
+  if (Object.prototype.hasOwnProperty.call(table, key)) hit = table[key];
+  else if (data.default_situation_query && normQuery(data.default_situation_query) === key && data.default_situation) hit = data.default_situation;
+  if (!hit || !Array.isArray(hit.articles) || !hit.articles.length) return null;
+  const out = JSON.parse(JSON.stringify(hit));
+  out.fetched_date = out.fetched_date || data.generated_at || todayKst();
+  out.warnings = (warnings || []).concat([
+    "실시간 조회가 지연되어 " + out.fetched_date + " 기준으로 미리 저장해 둔 결과를 보여 드려요. 잠시 뒤 다시 시도하면 최신 결과를 가져옵니다.",
+  ]);
+  out.partial = true;
+  out.fallback = true;
+  return out;
+}
+
 // ── 상황 → 법령 결과 생성 ───────────────────────────────────────────────────
 async function buildSituation(query, deadline) {
   const q = String(query || "").trim().split(/\s+/).join(" ").slice(0, 300);
@@ -605,11 +692,11 @@ async function buildSituation(query, deadline) {
   const penaltyBoost = tokens.some(function (t) { return PENALTY_WORDS.includes(t); }) ||
     PENALTY_WORDS.some(function (w) { return q.includes(w); });
 
-  // ① 기본 의미검색
+  // ① 기본 의미검색 — 최대 12초, 실패하면 300ms 뒤 1회 재시도(뒤 병렬 조회용 6초는 예약)
   let base = null;
   try {
-    const baseTimeout = Math.max(1.5, Math.min(6.0, deadline - nowSec() - 0.8));
-    base = await mcp("search_situation", { query: q }, baseTimeout);
+    const baseTimeout = Math.max(2.0, Math.min(DEFAULT_TIMEOUT, deadline - nowSec() - 0.8));
+    base = await mcp("search_situation", { query: q }, baseTimeout, undefined, { deadline: deadline, reserve: 6.0 });
   } catch (exc) {
     warnings.push("상황 검색 호출이 지연되었어요: " + String(exc && exc.message ? exc.message : exc).slice(0, 120));
   }
@@ -621,10 +708,10 @@ async function buildSituation(query, deadline) {
   let merged = scoredBase.length ? mergeScored([scoredBase]) : [];
   if (baseItems.length && needsTerms(tokens, sortedBase)) {
     const term = pickTerms(q);
-    if (term && nowSec() < deadline - 3.4) {
+    if (term && nowSec() < deadline - 7.0) {
       try {
-        const termTimeout = Math.max(1.5, Math.min(5.0, deadline - nowSec() - 2.4));
-        const second = await mcp("search_situation", { query: q, terms: term }, termTimeout);
+        const termTimeout = Math.max(1.5, Math.min(10.0, deadline - nowSec() - 6.0));
+        const second = await mcp("search_situation", { query: q, terms: term }, termTimeout, undefined, { deadline: deadline, reserve: 6.0 });
         const items2 = second["결과"] || [];
         if (items2.length) {
           termsUsed = term;
@@ -639,6 +726,9 @@ async function buildSituation(query, deadline) {
   }
 
   if (!merged.length) {
+    // 예시 상황처럼 미리 저장해 둔 결과가 있으면 빈 화면 대신 그걸 보여 준다.
+    const fallback = warnings.length ? fallbackSituation(q, warnings) : null;
+    if (fallback) return fallback;
     return {
       query: q,
       terms: termsUsed,
@@ -701,21 +791,22 @@ async function buildSituation(query, deadline) {
     tasks.push({ key: key, promise: Promise.resolve().then(fn) });
   }
 
+  const taskOpts = { deadline: deadline, reserve: 0 };
   chosen.slice(0, 3).forEach(function (item, idx) {
     addTask(["article", idx], function () {
       return fetchArticle(
         item["법령명"] || "", item["조문번호"], item["가지번호"] || "",
-        item["mst"], item["ef_yd"], Math.max(1.0, Math.min(5.0, remaining))
+        item["mst"], item["ef_yd"], Math.max(1.0, Math.min(DEFAULT_TIMEOUT, remaining)), taskOpts
       );
     });
   });
-  addTask(["penalties", 0], function () { return mcp("get_penalties", { law_name: penaltyLaw }, Math.max(1.0, Math.min(6.0, remaining))); });
-  addTask(["hierarchy", 0], function () { return mcp("get_law_hierarchy", { law_name: penaltyLaw }, Math.max(1.0, Math.min(8.0, remaining))); });
-  addTask(["upcoming", 0], function () { return mcp("get_upcoming_changes", { law_name: penaltyLaw }, Math.max(1.0, Math.min(6.0, remaining))); });
-  addTask(["info", 0], function () { return mcp("get_law_info", { law_name: penaltyLaw }, Math.max(1.0, Math.min(6.0, remaining))); });
+  addTask(["penalties", 0], function () { return mcp("get_penalties", { law_name: penaltyLaw }, Math.max(1.0, Math.min(DEFAULT_TIMEOUT, remaining)), undefined, taskOpts); });
+  addTask(["hierarchy", 0], function () { return mcp("get_law_hierarchy", { law_name: penaltyLaw }, Math.max(1.0, Math.min(DEFAULT_TIMEOUT + 4.0, remaining)), undefined, taskOpts); });
+  addTask(["upcoming", 0], function () { return mcp("get_upcoming_changes", { law_name: penaltyLaw }, Math.max(1.0, Math.min(DEFAULT_TIMEOUT, remaining)), undefined, taskOpts); });
+  addTask(["info", 0], function () { return mcp("get_law_info", { law_name: penaltyLaw }, Math.max(1.0, Math.min(DEFAULT_TIMEOUT, remaining)), undefined, taskOpts); });
   if (precQ) {
     addTask(["prec", 0], function () {
-      return mcp("search_precedent", { query: precQ, full_text: true, display: 4 }, Math.max(1.0, Math.min(5.0, remaining)));
+      return mcp("search_precedent", { query: precQ, full_text: true, display: 4 }, Math.max(1.0, Math.min(DEFAULT_TIMEOUT, remaining)), undefined, taskOpts);
     });
   }
 
@@ -809,10 +900,10 @@ async function buildLaw(queryName, deadline) {
 
   const remaining = Math.max(1.0, deadline - nowSec());
   const tasks = [
-    { key: "info", promise: Promise.resolve().then(function () { return mcp("get_law_info", { law_name: name }, Math.min(6.0, remaining)); }) },
-    { key: "hier", promise: Promise.resolve().then(function () { return mcp("get_law_hierarchy", { law_name: name }, Math.min(8.0, remaining)); }) },
-    { key: "upc", promise: Promise.resolve().then(function () { return mcp("get_upcoming_changes", { law_name: name }, Math.min(6.0, remaining)); }) },
-    { key: "list", promise: Promise.resolve().then(function () { return mcp("get_article_list", { law_name: name, limit: 200, offset: 0 }, Math.min(6.0, remaining)); }) },
+    { key: "info", promise: Promise.resolve().then(function () { return mcp("get_law_info", { law_name: name }, Math.min(DEFAULT_TIMEOUT, remaining)); }) },
+    { key: "hier", promise: Promise.resolve().then(function () { return mcp("get_law_hierarchy", { law_name: name }, Math.min(DEFAULT_TIMEOUT + 4.0, remaining)); }) },
+    { key: "upc", promise: Promise.resolve().then(function () { return mcp("get_upcoming_changes", { law_name: name }, Math.min(DEFAULT_TIMEOUT, remaining)); }) },
+    { key: "list", promise: Promise.resolve().then(function () { return mcp("get_article_list", { law_name: name, limit: 200, offset: 0 }, Math.min(DEFAULT_TIMEOUT, remaining)); }) },
   ];
   const settled = await raceAll(tasks.map(function (t) { return t.promise; }), remaining * 1000 + 250);
 
@@ -961,7 +1052,7 @@ async function handleApi(request, url) {
       const key = "search:" + q.toLowerCase();
       const hit = await cacheGet(key, TTL_SEARCH);
       if (hit !== null) return jsonResponse(hit);
-      const raw = await mcp("search_law_name", { query: q, display: 20 }, 5.0);
+      const raw = await mcp("search_law_name", { query: q, display: 20 }, DEFAULT_TIMEOUT);
       const itemsRaw = raw["결과"] || [];
 
       const rank = function (entry) {
@@ -1067,7 +1158,7 @@ async function handleApi(request, url) {
     const efYd = (url.searchParams.get("ef_yd") || "").trim() || null;
     if (!no) return jsonError("조문 번호(no 또는 article)가 필요해요.", 400);
     try {
-      const art = await fetchArticle(law, no, branch, mst, efYd, 6.0);
+      const art = await fetchArticle(law, no, branch, mst, efYd, DEFAULT_TIMEOUT);
       if (!art) return jsonError("조문을 찾지 못했어요.", 404);
       let link = art["출처"];
       if (!link && law) {
@@ -1099,7 +1190,7 @@ async function handleApi(request, url) {
     let offsetInt = parseInt(offsetArg, 10);
     if (!Number.isFinite(offsetInt) || offsetInt < 0) offsetInt = 0;
     try {
-      const raw = await mcp("get_article_list", { law_name: law, limit: 200, offset: offsetInt }, 6.0);
+      const raw = await mcp("get_article_list", { law_name: law, limit: 200, offset: offsetInt }, DEFAULT_TIMEOUT);
       const items = (raw["조문목록"] || []).map(function (row) { return { no: row["조문"], title: row["제목"] || "" }; });
       return jsonResponse({
         law: raw["법령명"] || law,
@@ -1119,7 +1210,7 @@ async function handleApi(request, url) {
     const hit = await cacheGet(cacheKey, TTL_PRECEDENT);
     if (hit !== null) return jsonResponse(hit);
     try {
-      const raw = await mcp("get_precedent", { prec_id: precId }, 6.5);
+      const raw = await mcp("get_precedent", { prec_id: precId }, DEFAULT_TIMEOUT);
       const out = {
         id: raw["prec_id"] || precId,
         name: raw["사건명"],
@@ -1147,7 +1238,7 @@ async function handleApi(request, url) {
     const text = String(data.text || "").trim().slice(0, 600);
     if (!text) return jsonError("검증할 인용 문장을 보내 주세요.", 400);
     try {
-      const raw = await mcp("verify_citations", { text: text }, 6.0);
+      const raw = await mcp("verify_citations", { text: text }, DEFAULT_TIMEOUT);
       const items = (raw["검증"] || []).map(function (row) {
         return {
           citation: row["인용"],

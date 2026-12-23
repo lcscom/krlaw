@@ -74,6 +74,28 @@ def main() -> int:
         print("[seed] ERROR: 기본 법령 결과가 비었습니다.")
         return 1
 
+    # 예시 상황 칩 4개에 대한 비상 폴백 — 실시간 조회가 재시도까지 실패할 때만 쓴다.
+    # 라이브 응답이 항상 우선이고, 폴백은 실제 조회일(fetched_date)을 그대로 유지한다.
+    fallbacks: dict[str, dict] = {}
+    for q in EXAMPLES:
+        if q == args.situation:
+            fallbacks[q] = situation
+            continue
+        for _ in range(2):
+            try:
+                fb = backend.build_situation(q, deadline=time.monotonic() + args.budget)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[seed] fallback error {q}: {exc}")
+                continue
+            if fb.get("articles"):
+                fallbacks[q] = fb
+                break
+        got = fallbacks.get(q) or {}
+        print(f"[seed] fallback: {q} -> articles={len(got.get('articles', []))} "
+              f"warnings={got.get('warnings')}")
+    if len(fallbacks) < len(EXAMPLES):
+        print(f"[seed] WARNING: 예시 폴백 {len(fallbacks)}/{len(EXAMPLES)}건만 채워짐")
+
     seed = {
         "generated_at": backend.today_kst(),
         "app": {
@@ -85,6 +107,7 @@ def main() -> int:
         "law_presets": LAW_PRESETS,
         "default_situation_query": args.situation,
         "default_situation": situation,
+        "situation_fallbacks": fallbacks,
         "default_law_name": args.law,
         "default_law": law,
         "disclaimer": backend.DISCLAIMER,
