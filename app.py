@@ -907,10 +907,19 @@ def api_article():
     law = (request.args.get("law") or "").strip()
     no = (request.args.get("no") or "").strip()
     branch = (request.args.get("branch") or "").strip()
+    article_arg = (request.args.get("article") or "").strip()
+    if not no and article_arg:
+        # ?law=개인정보 보호법&article=제34조의2 형식도 받는다.
+        m = re.search(r"(\d+)", article_arg)
+        if m:
+            no = m.group(1)
+        mb = re.search(r"의\s*(\d+)", article_arg)
+        if mb and not branch:
+            branch = mb.group(1)
     mst = (request.args.get("mst") or "").strip() or None
     ef_yd = (request.args.get("ef_yd") or "").strip() or None
     if not no:
-        return _json_error("조문 번호(no)가 필요해요.")
+        return _json_error("조문 번호(no 또는 article)가 필요해요.")
     try:
         art = fetch_article(law, no, branch, mst, ef_yd, timeout=6.0)
         if not art:
