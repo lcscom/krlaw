@@ -56,6 +56,11 @@ krlaw/
 ├── seed_data.json    # 빌드 시점 실측 기본 데이터 (JSON)
 ├── seed_data.py      # 같은 데이터의 파이썬 모듈 (미니앱 폴더 업로드 대비)
 ├── requirements.txt  # flask, requests
+├── wrangler.toml     # Cloudflare Workers 배포 설정 (krlaw.withpic.app)
+├── cloudflare/
+│   ├── worker.src.js # Workers 백엔드 소스 (app.py + lawmcp.py 의 JavaScript 포팅)
+│   ├── build.py      # worker.src.js 에 index.html·seed_data.json 을 끼워 worker.js 생성
+│   └── worker.js     # 배포 번들 (build.py 생성물 — 직접 고치지 말 것)
 ├── tools/
 │   ├── build_seed.py # seed_data.json / .py 재생성
 │   └── dev_server.py # 로컬 미리보기 서버 (index.html + /api)
@@ -128,6 +133,46 @@ python3 tools/build_seed.py --situation "가게에서 개인정보 유출됐어�
 
 피클 미니앱으로 배포할 때는 `krlaw/` 폴더를 그대로 올립니다(`app.py`·`lawmcp.py`·`seed_data.py`·`index.html`).
 페이지는 앱이 띄우고 `api/...` 호출만 `app.py`로 갑니다.
+
+---
+
+## Cloudflare Workers 배포 (무료 플랜 · <https://krlaw.withpic.app>)
+
+같은 앱을 Cloudflare Workers **Free 플랜(0원)** 위에서 그대로 돌립니다.
+백엔드(`app.py` + `lawmcp.py`)와 시드 로더를 JavaScript로 옮긴 `cloudflare/worker.src.js`에
+`index.html`과 `seed_data.json`을 번들해 **단일 Worker 스크립트**(`cloudflare/worker.js`)로 배포합니다.
+
+- **요청 처리**: `GET /`(또는 `/index.html`)은 번들에 들어 있는 페이지를 그대로 내려주고, 페이지는 `fetch("api/load")`로 초기 시드를 받습니다.
+  `/api/*` 경로·응답 모양은 Flask 버전과 1:1입니다(`/api/health`, `/api/load`, `/api/presets`, `/api/search`, `/api/situation`, `/api/diagram`, `/api/article`, `/api/articles`, `/api/precedent`, `/api/verify`).
+- **무료 한도 대응**: CPU 10ms/요청 — 무거운 루프 없이 점수 계산만 하고 I/O는 대기로 처리합니다.
+  동시 아웃바운드 `fetch`는 6개로 제한(`MAX_PARALLEL_FETCH`), `AbortSignal.timeout()`으로 요청 예산 `TOTAL_BUDGET = 8.6초` 안에서만 기다립니다.
+- **캐시**: SQLite 대신 Cloudflare Cache API(`caches.default`)에 같은 키·TTL(상황 6시간 · 법령 12시간 · 조문/검색/판례 24시간 · 도구 응답 12시간)로 저장합니다.
+  Cache API는 커스텀 도메인(`krlaw.withpic.app`)에서만 동작하므로 `workers.dev` 주소는 캐시 없이 동작합니다.
+- **정적 자산**: 외부 CDN·바인딩·KV·D1 없음(무료 범위 밖 과금 요소 없음).
+
+```bash
+# 1) 번들 생성 (index.html / seed_data.json 수정 후 반드시)
+python3 cloudflare/build.py
+
+# 2) 배포 (Wrangler 사용 시, 저장소 루트에서)
+wrangler deploy          # wrangler.toml 의 routes 로 krlaw.withpic.app 커스텀 도메인 연결
+```
+
+Wrangler 없이 Cloudflare REST API로 배포하는 방법:
+
+```bash
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/workers/scripts/krlaw" \
+  -H "Authorization: Bearer $CF_API_TOKEN" \
+  -F 'metadata={"main_module":"worker.js","compatibility_date":"2026-12-01"};type=application/json' \
+  -F 'worker.js=@cloudflare/worker.js;type=application/javascript+module'
+
+# 커스텀 도메인(krlaw.withpic.app) 연결 — zone_id 는 withpic.app 존 ID
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/workers/domains" \
+  -H "Authorization: Bearer $CF_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"environment":"production","hostname":"krlaw.withpic.app","service":"krlaw","zone_id":"'"$CF_ZONE_ID"'"}'
+```
+
+필요 권한: 계정 `Workers Scripts: Edit`, 존 `withpic.app` 의 `Workers Routes: Edit`·`Zone: Read`.
 
 ---
 
