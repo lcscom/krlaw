@@ -109,8 +109,8 @@ krlaw/
   체계도가 지연되면 결과에 `warnings`·`partial`을 남기고 위계 카드 없이 나머지를 보여 줍니다.
 - 결과·도구 응답은 `DATA_DIR/law_graph.db` (SQLite)에 캐시합니다.
   (상황 6시간 · 법령 12시간 · 조문/검색/판례 24시간 · 도구 응답 12시간. `DATA_DIR` 미지정 시 `krlaw/.data/`)
-- 로컬 실측(2026-12-23): `/api/load` 0.01s, `/api/search` 0.5~0.8s, `/api/article` 0.54s,
-  `/api/precedent` 0.5~0.7s, `/api/verify` 0.5~1.4s, `/api/diagram` 3.5s(근로기준법), `/api/situation` 1.1~7.2s.
+- 로컬 실측(2026-12-23): `/api/load` 0.01s, `/api/search` 0.5–0.8초, `/api/article` 0.54s,
+  `/api/precedent` 0.5–0.7초, `/api/verify` 0.5–1.4초, `/api/diagram` 3.5s(근로기준법), `/api/situation` 1.1–7.2초.
 
 ---
 
